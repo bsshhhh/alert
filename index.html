@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<title>새 탭</title>
+<link rel="icon" href="data:,">
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.20.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<style>
+  body { margin:0; font-family: "Segoe UI", system-ui, "Malgun Gothic", sans-serif; background:#111; color:#eee;
+         display:flex; flex-direction:column; align-items:center; padding:16px; }
+  #wrap { position:relative; width:640px; max-width:100%; }
+  video, canvas { width:100%; display:block; transform:scaleX(-1); border-radius:12px; }
+  canvas { position:absolute; inset:0; pointer-events:none; }
+  .controls { display:flex; gap:16px; flex-wrap:wrap; align-items:center; margin:12px 0; }
+  button { font-size:16px; padding:8px 18px; border:0; border-radius:8px; background:#5b5fc7;
+           color:#fff; cursor:pointer; }
+  button:disabled { background:#555; }
+  button.sub { background:#333; font-size:14px; }
+  #status { font-size:14px; color:#9cf; min-height:20px; }
+  #status.err { color:#ff6b6b; }
+  #log { width:640px; max-width:100%; font-size:13px; color:#ccc; max-height:160px;
+         overflow:auto; background:#1b1b1b; border-radius:8px; padding:8px; box-sizing:border-box; }
+
+  /* 메신저 스타일 알림 */
+  #toasts { position:fixed; right:20px; bottom:20px; display:flex; flex-direction:column; gap:10px; z-index:99; }
+  .toast { width:360px; background:#fff; color:#242424; border-radius:8px; overflow:hidden;
+           box-shadow:0 8px 28px rgba(0,0,0,.28); transform:translateX(30px); opacity:0;
+           transition:all .35s cubic-bezier(.2,.8,.2,1); }
+  .toast.show { transform:translateX(0); opacity:1; }
+  .toast .head { display:flex; align-items:center; gap:8px; padding:10px 14px 0; font-size:12px; color:#616161; }
+  .toast .dot { width:14px; height:14px; border-radius:3px; background:#5b5fc7; }
+  .toast .head .time { margin-left:auto; }
+  .toast .main { display:flex; gap:12px; padding:10px 14px 14px; align-items:flex-start; }
+  .toast .avatar { width:36px; height:36px; border-radius:50%; flex-shrink:0; color:#fff;
+                   display:flex; align-items:center; justify-content:center; font-size:20px; font-weight:700; }
+  .toast .body { flex:1; min-width:0; }
+  .toast .name { font-weight:600; font-size:14px; margin-bottom:2px; }
+  .toast .msg { font-size:13px; color:#424242; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <video id="v" autoplay muted playsinline></video>
+  <canvas id="c"></canvas>
+</div>
+<div class="controls">
+  <button id="start">감시 시작</button>
+  <button id="test" class="sub">3초 뒤 테스트 알림</button>
+  <label>민감도 <input id="sens" type="range" min="1" max="10" value="5"></label>
+  <label><input id="useMotion" type="checkbox" checked> 움직임 감지도 사용</label>
+</div>
+<div id="status">⏳ 스크립트 불러오는 중... (이 글자가 계속 보이면 코드가 덜 붙여진 거야)</div>
+<div id="log"></div>
+<div id="toasts"></div>
+
+<script>
+// ================= 설정 =================
+const MODEL = 'mobilenet_v2';   // 느리면 'lite_mobilenet_v2' (대신 가려진 사람을 잘 못 잡음)
+const MIN_SCORE = 0.3;          // 오탐이 많으면 0.4
+
+const NOTI_NAME = 'Teams';                // 알림 제목 (보내는 사람 자리)
+const NOTI_MSG  = '새로운 메시지입니다.';  // 알림 내용
+const ARROWS       = { left: '←', right: '→', center: '↓', close: '‼' };   // 왼쪽 / 오른쪽 / 바로 뒤 / 다가옴
+const ARROW_COLORS = { left: '#5b5fc7', right: '#5b5fc7', center: '#5b5fc7', close: '#c4314b' };
+// ========================================
+
+const v = document.getElementById('v'), c = document.getElementById('c'), ctx = c.getContext('2d');
+const statusEl = document.getElementById('status'), logEl = document.getElementById('log');
+const toastsEl = document.getElementById('toasts');
+const btn = document.getElementById('start');
+const DIR_KO = { left: '왼쪽', right: '오른쪽', center: '바로 뒤', close: '다가옴' };
+
+function setStatus(msg, isErr) { statusEl.textContent = msg; statusEl.className = isErr ? 'err' : ''; }
+window.addEventListener('error', e => setStatus('❌ 에러: ' + e.message, true));
+window.addEventListener('unhandledrejection', e => setStatus('❌ 에러: ' + (e.reason && e.reason.message || e.reason), true));
+
+// 화살표 아이콘 (윈도우 알림용 이미지)
+const iconCache = {};
+function arrowIcon(dir) {
+  if (iconCache[dir]) return iconCache[dir];
+  const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+  const x = cv.getContext('2d');
+  x.fillStyle = ARROW_COLORS[dir];
+  x.beginPath(); x.arc(64, 64, 64, 0, Math.PI * 2); x.fill();
+  x.fillStyle = '#fff'; x.font = 'bold 84px sans-serif';
+  x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText(ARROWS[dir], 64, 70);
+  return iconCache[dir] = cv.toDataURL();
+}
+
+// 백그라운드 탭에서도 루프가 안 느려지게 Worker 타이머 사용
+const tick = new Worker(URL.createObjectURL(new Blob(
+  ['let t; onmessage = e => { clearTimeout(t); t = setTimeout(() => postMessage(0), e.data); };'],
+  { type: 'text/javascript' })));
+tick.onmessage = () => loop();
+
+const SW = 64, SH = 48;
+const small = document.createElement('canvas'); small.width = SW; small.height = SH;
+const sctx = small.getContext('2d', { willReadFrequently: true });
+
+let model, meBox = null, meSeenAt = 0, lastAlert = 0, lastDir = null;
+let motionStreak = 0, otherStreak = 0, startedAt = 0, trail = [], bg = null;
+const COOLDOWN = 3000;
+
+const area = b => b[2] * b[3];
+const iou = (a, b) => {
+  const x1 = Math.max(a[0], b[0]), y1 = Math.max(a[1], b[1]);
+  const x2 = Math.min(a[0] + a[2], b[0] + b[2]), y2 = Math.min(a[1] + a[3], b[1] + b[3]);
+  const inter = Math.max(0, x2 - x1) * Math.max(0, y2 - y1);
+  return inter / (area(a) + area(b) - inter);
+};
+const notifState = () => ('Notification' in window ? Notification.permission : '지원 안 됨');
+
+btn.addEventListener('click', async () => {
+  btn.disabled = true;
+  setStatus('👆 준비하는 중...');
+  try {
+    if (typeof cocoSsd === 'undefined') throw new Error('AI 모델 라이브러리를 못 불러왔어 (인터넷 확인)');
+    if ('Notification' in window && Notification.permission === 'default') {
+      try { await Notification.requestPermission(); } catch (_) {}
+    }
+    setStatus('📷 카메라 켜는 중...');
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 } });
+    v.srcObject = stream; await v.play();
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    setStatus('🧠 AI 모델 불러오는 중...');
+    model = await cocoSsd.load({ base: MODEL });
+    startedAt = Date.now();
+    btn.textContent = '감시 중...';
+    loop();
+  } catch (e) {
+    setStatus('❌ ' + (e.name === 'NotAllowedError' ? '카메라 권한이 거부됐어' :
+               e.name === 'NotReadableError' ? '다른 프로그램이 카메라를 쓰고 있어' :
+               e.name === 'NotFoundError' ? '카메라를 못 찾았어' : e.message), true);
+    btn.disabled = false;
+  }
+});
+
+// 테스트: 누르고 3초 안에 다른 창으로 넘어가 봐
+document.getElementById('test').addEventListener('click', async () => {
+  if ('Notification' in window && Notification.permission === 'default') {
+    try { await Notification.requestPermission(); } catch (_) {}
+  }
+  setStatus(`🧪 3초 뒤 테스트 알림 · 알림권한: ${notifState()}`);
+  setTimeout(() => { lastAlert = 0; lastDir = null; trigger('center', '테스트'); }, 3000);
+});
+
+// 카메라 원본 기준 x(0~1) → 앉은 사람 기준 방향 (카메라는 나를 마주보니까 좌우 반대)
+// 방향이 반대로 나오면 'left'와 'right'를 서로 바꿔
+function toDir(rawX) {
+  const userX = 1 - rawX;
+  if (userX < 0.4) return 'left';
+  if (userX > 0.6) return 'right';
+  return 'center';
+}
+
+async function loop() {
+  try {
+    const now = Date.now();
+    const people = (await model.detect(v, 10, MIN_SCORE)).filter(p => p.class === 'person');
+
+    // '나' = 직전 내 박스와 가장 많이 겹치는 사람
+    let meIdx = -1;
+    if (meBox) {
+      let best = 0.3;
+      people.forEach((p, i) => { const s = iou(p.bbox, meBox); if (s > best) { best = s; meIdx = i; } });
+    }
+    // 처음 시작했거나 2초 넘게 나를 놓쳤을 때만 가장 큰 사람을 나로 정함
+    if (meIdx < 0 && people.length && (!meBox || now - meSeenAt > 2000)) {
+      meIdx = people.reduce((bi, p, i) => area(p.bbox) > area(people[bi].bbox) ? i : bi, 0);
+    }
+    if (meIdx >= 0) { meBox = people[meIdx].bbox; meSeenAt = now; }
+
+    const others = people.filter((_, i) => i !== meIdx).sort((a, b) => area(b.bbox) - area(a.bbox));
+
+    // 다른 사람: 2프레임 연속으로 잡혀야 인정 (오탐 방지)
+    otherStreak = others.length ? otherStreak + 1 : 0;
+    let personDir = null;
+    if (others.length) {
+      const [x, , w, h] = others[0].bbox;
+      trail.push({ t: now, h });
+      trail = trail.filter(e => now - e.t < 1500);
+      const approaching = trail.length >= 3 && h > trail[0].h * 1.15;   // 1.5초 사이 15% 이상 커짐
+      personDir = approaching ? 'close' : toDir((x + w / 2) / v.videoWidth);
+    } else {
+      trail = [];
+    }
+
+    const m = document.getElementById('useMotion').checked ? motionOutside(meBox) : { ratio: 0, cx: 0.5 };
+    const sens = +document.getElementById('sens').value;
+    const threshold = (11 - sens) * 0.008;
+    motionStreak = (m.ratio > threshold && m.ratio < 0.6) ? motionStreak + 1 : 0;
+
+    draw(people, meIdx);
+    setStatus(`✅ 감시 중 · 사람 ${people.length}명 · 배경 변화 ${(m.ratio * 100).toFixed(1)}% · 알림권한: ${notifState()}`);
+
+    if (now - startedAt > 2000) {
+      if (otherStreak >= 2) trigger(personDir, personDir === 'close' ? '다가옴' : '사람');
+      else if (motionStreak >= 2) trigger(toDir(m.cx), '움직임');
+    }
+  } catch (e) {
+    setStatus('❌ 감지 중 에러: ' + e.message, true);
+  }
+  tick.postMessage(120);
+}
+
+// 배경 이미지와 비교해서 내 몸 바깥의 변화 비율 계산
+function motionOutside(box) {
+  sctx.drawImage(v, 0, 0, SW, SH);
+  const d = sctx.getImageData(0, 0, SW, SH).data;
+  const g = new Float32Array(SW * SH);
+  for (let i = 0; i < g.length; i++) g[i] = d[i*4]*0.3 + d[i*4+1]*0.59 + d[i*4+2]*0.11;
+  if (!bg) { bg = g; return { ratio: 0, cx: 0.5 }; }
+
+  const sx = SW / v.videoWidth, sy = SH / v.videoHeight;
+  let x0 = -1, y0 = -1, x1 = -1, y1 = -1;
+  if (box) {
+    const [bx, by, bw, bh] = box, mg = 0.05;   // 내 몸만 거의 딱 맞게 제외
+    x0 = (bx - bw*mg) * sx; x1 = (bx + bw*(1+mg)) * sx;
+    y0 = (by - bh*mg) * sy; y1 = (by + bh*(1+mg)) * sy;
+  }
+
+  let changed = 0, total = 0, sumX = 0;
+  for (let y = 0; y < SH; y++) for (let x = 0; x < SW; x++) {
+    const i = y * SW + x;
+    const inMe = x >= x0 && x <= x1 && y >= y0 && y <= y1;
+    if (!inMe) {
+      total++;
+      if (Math.abs(g[i] - bg[i]) > 30) { changed++; sumX += x; }
+    }
+    // 배경은 천천히 갱신: 누가 뒤에 멈춰 서 있으면 약 5초 뒤 배경으로 흡수됨
+    bg[i] += (g[i] - bg[i]) * (inMe ? 0.2 : 0.03);
+  }
+  return { ratio: total ? changed / total : 0, cx: changed ? (sumX / changed) / SW : 0.5 };
+}
+
+function draw(people, meIdx) {
+  ctx.clearRect(0, 0, c.width, c.height);
+  people.forEach((p, i) => {
+    const [x, y, w, h] = p.bbox;
+    const isMe = i === meIdx;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = isMe ? '#3f6' : '#f33';
+    ctx.strokeRect(x, y, w, h);
+    ctx.save();
+    ctx.scale(-1, 1);
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.font = 'bold 18px sans-serif';
+    ctx.fillText(isMe ? '나' : `누구냐! ${(p.score * 100) | 0}%`, -(x + w) + 4, y + 20);
+    ctx.restore();
+  });
+}
+
+function trigger(dir, kind) {
+  const now = Date.now();
+  // 쿨다운 중이어도 '다가옴'은 한 번 더 알려줌
+  if (now - lastAlert < COOLDOWN && !(dir === 'close' && lastDir !== 'close')) return;
+  lastAlert = now; lastDir = dir;
+
+  const looking = !document.hidden && document.hasFocus();
+  if (!looking && 'Notification' in window && Notification.permission === 'granted') {
+    // 다른 창 보는 중 → 윈도우 알림 (무음)
+    const n = new Notification(NOTI_NAME, { body: NOTI_MSG, icon: arrowIcon(dir), silent: true });
+    n.onclick = () => { window.focus(); n.close(); };
+    setTimeout(() => n.close(), 5000);
+  } else {
+    // 이 페이지 보는 중 → 오른쪽 아래 토스트
+    showToast(dir);
+  }
+
+  const t = new Date().toLocaleTimeString();
+  logEl.innerHTML = `<div>${t} — ${DIR_KO[dir]} (${kind})</div>` + logEl.innerHTML;
+}
+
+function showToast(dir) {
+  const el = document.createElement('div');
+  el.className = 'toast';
+  const t = new Date().toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
+  el.innerHTML = `
+    <div class="head"><span class="dot"></span>새 메시지<span class="time">${t}</span></div>
+    <div class="main">
+      <div class="avatar" style="background:${ARROW_COLORS[dir]}">${ARROWS[dir]}</div>
+      <div class="body">
+        <div class="name">${NOTI_NAME}</div>
+        <div class="msg">${NOTI_MSG}</div>
+      </div>
+    </div>`;
+  toastsEl.appendChild(el);
+  requestAnimationFrame(() => el.classList.add('show'));
+  setTimeout(() => {
+    el.classList.remove('show');
+    setTimeout(() => el.remove(), 350);
+  }, 5000);
+}
+
+setStatus(`✅ 준비 완료! "감시 시작"을 눌러줘 · 알림권한: ${notifState()}`);
+</script>
+</body>
+</html>
