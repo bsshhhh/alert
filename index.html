@@ -9,15 +9,26 @@
 <style>
   body { margin:0; font-family: "Segoe UI", system-ui, "Malgun Gothic", sans-serif; background:#111; color:#eee;
          display:flex; flex-direction:column; align-items:center; padding:16px; }
-  #wrap { position:relative; width:640px; max-width:100%; }
-  video, canvas { width:100%; display:block; transform:scaleX(-1); border-radius:12px; }
+
+  /* CCTV 화면 */
+  #wrap { position:relative; width:220px; border:2px solid #333; border-radius:4px; overflow:hidden; background:#000; }
+  video, canvas { width:100%; display:block; transform:scaleX(-1); }
   canvas { position:absolute; inset:0; pointer-events:none; }
-  .controls { display:flex; gap:16px; flex-wrap:wrap; align-items:center; margin:12px 0; }
+  video { filter: grayscale(1) contrast(1.2) brightness(0.9); }
+  #wrap::after { content:''; position:absolute; inset:0; pointer-events:none;
+                 background: repeating-linear-gradient(0deg, rgba(0,0,0,.3) 0 1px, transparent 1px 3px); }
+  .cam, .ts { position:absolute; z-index:2; font:10px monospace; color:#ddd; text-shadow:0 0 2px #000; }
+  .cam { left:6px; top:4px; }
+  .ts  { right:6px; bottom:4px; }
+  .rec { color:#f33; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity:0; } }
+
+  .controls { display:flex; gap:16px; flex-wrap:wrap; align-items:center; justify-content:center; margin:12px 0; }
   button { font-size:16px; padding:8px 18px; border:0; border-radius:8px; background:#5b5fc7;
            color:#fff; cursor:pointer; }
   button:disabled { background:#555; }
   button.sub { background:#333; font-size:14px; }
-  #status { font-size:14px; color:#9cf; min-height:20px; }
+  #status { font-size:14px; color:#9cf; min-height:20px; text-align:center; }
   #status.err { color:#ff6b6b; }
   #log { width:640px; max-width:100%; font-size:13px; color:#ccc; max-height:160px;
          overflow:auto; background:#1b1b1b; border-radius:8px; padding:8px; box-sizing:border-box; }
@@ -43,6 +54,8 @@
 <div id="wrap">
   <video id="v" autoplay muted playsinline></video>
   <canvas id="c"></canvas>
+  <div class="cam">CAM 01 <span class="rec">● REC</span></div>
+  <div class="ts" id="ts"></div>
 </div>
 <div class="controls">
   <button id="start">감시 시작</button>
@@ -58,6 +71,7 @@
 // ================= 설정 =================
 const MODEL = 'mobilenet_v2';   // 느리면 'lite_mobilenet_v2' (대신 가려진 사람을 잘 못 잡음)
 const MIN_SCORE = 0.3;          // 오탐이 많으면 0.4
+const NEAR = 0.3;               // 사람 박스 높이가 화면의 30%보다 작으면(멀면) 무시. 클수록 더 가까이 와야 반응
 
 const NOTI_NAME = 'Teams';                // 알림 제목 (보내는 사람 자리)
 const NOTI_MSG  = '새로운 메시지입니다.';  // 알림 내용
@@ -158,6 +172,7 @@ function toDir(rawX) {
 async function loop() {
   try {
     const now = Date.now();
+    const t0 = performance.now();
     const people = (await model.detect(v, 10, MIN_SCORE)).filter(p => p.class === 'person');
 
     // '나' = 직전 내 박스와 가장 많이 겹치는 사람
@@ -172,16 +187,21 @@ async function loop() {
     }
     if (meIdx >= 0) { meBox = people[meIdx].bbox; meSeenAt = now; }
 
-    const others = people.filter((_, i) => i !== meIdx).sort((a, b) => area(b.bbox) - area(a.bbox));
+    // 나 말고 다른 사람들 중 가까운 사람만
+    const rest = people.filter((_, i) => i !== meIdx);
+    const others = rest
+      .filter(p => p.bbox[3] > v.videoHeight * NEAR)
+      .sort((a, b) => area(b.bbox) - area(a.bbox));
+    const farOnly = rest.length > 0 && others.length === 0;   // 먼 사람만 있음
 
-    // 다른 사람: 2프레임 연속으로 잡혀야 인정 (오탐 방지)
+    // 다른 사람: 확실하면 바로, 애매하면 2프레임 연속일 때 인정
     otherStreak = others.length ? otherStreak + 1 : 0;
     let personDir = null;
     if (others.length) {
       const [x, , w, h] = others[0].bbox;
       trail.push({ t: now, h });
-      trail = trail.filter(e => now - e.t < 1500);
-      const approaching = trail.length >= 3 && h > trail[0].h * 1.15;   // 1.5초 사이 15% 이상 커짐
+      trail = trail.filter(e => now - e.t < 1000);
+      const approaching = trail.length >= 2 && h > trail[0].h * 1.12;   // 1초 사이 12% 이상 커짐
       personDir = approaching ? 'close' : toDir((x + w / 2) / v.videoWidth);
     } else {
       trail = [];
@@ -193,16 +213,18 @@ async function loop() {
     motionStreak = (m.ratio > threshold && m.ratio < 0.6) ? motionStreak + 1 : 0;
 
     draw(people, meIdx);
-    setStatus(`✅ 감시 중 · 사람 ${people.length}명 · 배경 변화 ${(m.ratio * 100).toFixed(1)}% · 알림권한: ${notifState()}`);
+    const nearest = rest.length ? Math.max(...rest.map(p => p.bbox[3])) / v.videoHeight : 0;
+    setStatus(`✅ 감시 중 · 사람 ${people.length}명 · 가장 큰 사람 ${(nearest * 100) | 0}% · 배경 변화 ${(m.ratio * 100).toFixed(1)}% · ${(performance.now() - t0) | 0}ms · ${tf.getBackend()} · 알림권한: ${notifState()}`);
 
     if (now - startedAt > 2000) {
-      if (otherStreak >= 2) trigger(personDir, personDir === 'close' ? '다가옴' : '사람');
-      else if (motionStreak >= 2) trigger(toDir(m.cx), '움직임');
+      const sure = others.length && others[0].score > 0.5;
+      if (sure || otherStreak >= 2) trigger(personDir, personDir === 'close' ? '다가옴' : '사람');
+      else if (motionStreak >= 2 && !farOnly) trigger(toDir(m.cx), '움직임');
     }
   } catch (e) {
     setStatus('❌ 감지 중 에러: ' + e.message, true);
   }
-  tick.postMessage(120);
+  tick.postMessage(20);
 }
 
 // 배경 이미지와 비교해서 내 몸 바깥의 변화 비율 계산
@@ -229,7 +251,7 @@ function motionOutside(box) {
       total++;
       if (Math.abs(g[i] - bg[i]) > 30) { changed++; sumX += x; }
     }
-    // 배경은 천천히 갱신: 누가 뒤에 멈춰 서 있으면 약 5초 뒤 배경으로 흡수됨
+    // 배경은 천천히 갱신: 누가 뒤에 멈춰 서 있으면 몇 초 뒤 배경으로 흡수됨
     bg[i] += (g[i] - bg[i]) * (inMe ? 0.2 : 0.03);
   }
   return { ratio: total ? changed / total : 0, cx: changed ? (sumX / changed) / SW : 0.5 };
@@ -240,14 +262,15 @@ function draw(people, meIdx) {
   people.forEach((p, i) => {
     const [x, y, w, h] = p.bbox;
     const isMe = i === meIdx;
-    ctx.lineWidth = 3;
-    ctx.strokeStyle = isMe ? '#3f6' : '#f33';
+    const far = !isMe && h <= v.videoHeight * NEAR;
+    ctx.lineWidth = 6;
+    ctx.strokeStyle = isMe ? '#3f6' : far ? '#888' : '#f33';   // 먼 사람은 회색
     ctx.strokeRect(x, y, w, h);
     ctx.save();
     ctx.scale(-1, 1);
     ctx.fillStyle = ctx.strokeStyle;
-    ctx.font = 'bold 18px sans-serif';
-    ctx.fillText(isMe ? '나' : `누구냐! ${(p.score * 100) | 0}%`, -(x + w) + 4, y + 20);
+    ctx.font = 'bold 44px sans-serif';
+    ctx.fillText(isMe ? '나' : `누구냐! ${(p.score * 100) | 0}%`, -(x + w) + 6, y + 46);
     ctx.restore();
   });
 }
@@ -293,6 +316,9 @@ function showToast(dir) {
     setTimeout(() => el.remove(), 350);
   }, 5000);
 }
+
+// CCTV 시계
+setInterval(() => { document.getElementById('ts').textContent = new Date().toLocaleString('sv-SE'); }, 1000);
 
 setStatus(`✅ 준비 완료! "감시 시작"을 눌러줘 · 알림권한: ${notifState()}`);
 </script>
